@@ -15,8 +15,13 @@ class ErrorBoundary extends React.Component {
     }
 
     handleReset = () => {
-        localStorage.removeItem('uc_roomId');
-        localStorage.removeItem('uc_getName');
+        try {
+            localStorage.removeItem('uc_roomId');
+            localStorage.removeItem('uc_getName');
+            localStorage.removeItem('uc_sessionToken');
+        } catch {
+            // Ignore storage errors
+        }
         window.location.reload();
     };
 

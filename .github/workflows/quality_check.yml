@@ -8,36 +8,58 @@ on:
 
 jobs:
   audit-backend:
-    name: Audit Server (Node.js)
+    name: Test & Audit Server (Node.js)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
+      - name: Install Dependencies
+        working-directory: ./server
+        run: npm ci
+      - name: Run Server Tests
+        working-directory: ./server
+        run: npm test
       - name: Audit Dependencies
         working-directory: ./server
         run: npm audit
 
   audit-frontend:
-    name: Audit Client (React)
+    name: Lint, Test, Build & Audit Client (React)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: client/package-lock.json
+      - name: Install Dependencies
+        working-directory: ./client
+        run: npm ci
+      - name: Lint Client
+        working-directory: ./client
+        run: npm run lint
+      - name: Run Client Tests
+        working-directory: ./client
+        run: npx vitest run
+      - name: Build Client
+        working-directory: ./client
+        run: npm run build
       - name: Audit Dependencies
         working-directory: ./client
         run: npm audit
 
   analyze-mobile:
-    name: Analyze Mobile (Flutter)
+    name: Analyze & Test Mobile (Flutter)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -48,3 +70,6 @@ jobs:
       - name: Analyze Code
         working-directory: ./mobile
         run: flutter analyze
+      - name: Run Mobile Tests
+        working-directory: ./mobile
+        run: flutter test

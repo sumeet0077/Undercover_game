@@ -1,16 +1,27 @@
-# React + Vite
+# Sigma Bluff — Web Client (`client/`)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+React 19 + Vite 7 + Tailwind CSS v4 web client for **Sigma Bluff** (supporting both live Socket.IO multiplayer and offline single-device Pass-and-Play).
 
-Currently, two official plugins are available:
+## Features
+- **Online Multiplayer:** Real-time Socket.IO gameplay with `full_sync`, clock-offset synced countdown timers (or explicit **Off** mode), live typing indicators, emoji reactions, host kick/transfer-host, and spectator queue.
+- **Pass-and-Play Mode:** Offline local single-device mode (`PassAndPlay.jsx` + `passAndPlayEngine.js`) with privacy-curtained handoffs, timers (including Off), verbal/typed clues, Glitch last-guess, and cumulative party scoreboard.
+- **QR & Shareable Invites:** Zero-dependency SVG QR generator (`/?room=<CODE>`) and invite code parser.
+- **Shoulder-Surfing Protection & Audio:** Hold-to-reveal / tap-to-peek secret card with 4-second auto-collapse, Web Audio SFX, Web Speech TTS, and independent SFX/TTS mute toggles persisted in `localStorage`.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Setup & Development
+```bash
+cd client
+npm ci
+npm run dev
+```
 
-## React Compiler
+### Server Endpoint Configuration
+- **Build/Dev Env:** Set `VITE_SERVER_URL` (defaults to `http://localhost:3000`).
+- **Runtime Override:** Append `?server=https://your-server.example.com` to the URL or click the Landing Screen **Server Settings** icon (stored in `localStorage` under `uc_serverUrl`).
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+## Verification Commands
+```bash
+npm run lint         # ESLint check
+npx vitest run       # Unit & component tests (Vitest + Testing Library)
+npm run build        # Production Vite bundle -> client/dist/
+```

@@ -1,10 +1,14 @@
 {
   "name": "sigmabluff",
   "version": "1.0.0",
-  "description": "",
+  "description": "Sigma Bluff real-time social deduction party game (Server, Web Client, Mobile App)",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test:server": "npm test --prefix server",
+    "test:client": "npm test --prefix client -- --run",
+    "lint:client": "npm run lint --prefix client",
+    "build:client": "npm run build --prefix client",
+    "test": "npm run test:server && npm run test:client"
   },
   "repository": {
     "type": "git",

@@ -1,356 +1,824 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' as io;
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:io' as io;
-import 'dart:async'; // For Timer
-import '../models/room.dart';
-import '../models/player.dart';
-
-import '../services/socket_service.dart';
 import '../core/constants.dart';
+import '../data/word_packs.dart';
+import '../models/player.dart';
+import '../models/room.dart';
+import '../services/audio_service.dart';
+import '../services/socket_service.dart';
+import '../services/tts_service.dart';
 
 class GameProvider extends ChangeNotifier {
-  final SocketService _socketService = SocketService();
-  
+  final SocketService _socketService;
+
   Room? _room;
   String _playerName = '';
+  dynamic _myAvatar = 0;
+  String _serverUrl = AppConstants.defaultBaseUrl;
+  String? _sessionToken;
   String? _myRole;
   String? _myWord;
   bool _isLoading = false;
   String? _errorMessage;
+  String? _pendingInviteRoomId;
+  String? _pendingInviteServerUrl;
+  bool _wasKicked = false;
 
-  // New state for feature parity
+  // Lifecycle & bootstrap guards
+  late final Future<void> _initFuture;
+  final List<MapEntry<String, Function(dynamic)>> _boundListeners = [];
+  bool _disposed = false;
+  bool _playerNameOverridden = false;
+  bool _serverUrlOverridden = false;
+  bool _customWordsOverridden = false;
+  bool _syncedPlayingViaFullSync = false;
+
+  // Parity & Feature state
   Map<String, dynamic>? _eliminatedInfo;
-  String? _typingPlayerId;
-  bool _isTyping = false;
+  Map<String, dynamic>? _glitchGuessPrompt;
+  final Map<String, String> _typingPlayers = {};
+  final Map<String, Timer> _typingPlayerTimers = {};
+  String? _myConfirmedVoteTarget;
   final List<Map<String, dynamic>> _reactions = [];
   Map<String, dynamic>? _gameResult;
+  List<List<String>> _customWords = [];
+  int _gameStartSeq = 0;
+  int _clockOffsetMs = 0;
+  int _latency = 0;
+  Timer? _latencyTimer;
+  Timer? _typingDebounceTimer;
+  Timer? _errorClearTimer;
+  Timer? _votingResultTimer;
+  Timer? _eliminationAudioTimer;
+  final List<Timer> _reactionTimers = [];
+  bool _isLocallyTyping = false;
 
   Room? get room => _room;
   String get playerName => _playerName;
+  dynamic get myAvatar => _myAvatar;
+  String get myAvatarDisplay => Player.resolveAvatar(_myAvatar);
+  String get serverUrl => _serverUrl;
+  String? get sessionToken => _sessionToken;
   String? get myRole => _myRole;
   String? get myWord => _myWord;
   bool get isLoading => _isLoading;
   String? get errorMessage => _errorMessage;
-  
-  // New getters
+  String? get pendingInviteRoomId => _pendingInviteRoomId;
+  String? get pendingInviteServerUrl => _pendingInviteServerUrl;
+  bool get wasKicked => _wasKicked;
+
   Map<String, dynamic>? get eliminatedInfo => _eliminatedInfo;
-  String? get typingPlayerId => _typingPlayerId;
-  bool get isTyping => _isTyping;
+  Map<String, dynamic>? get glitchGuessPrompt => _glitchGuessPrompt;
+  Map<String, String> get typingPlayers => Map.unmodifiable(_typingPlayers);
+  String? get typingPlayerId => _typingPlayers.isNotEmpty ? _typingPlayers.keys.last : null;
+  String? get typingPlayerName => _typingPlayers.isNotEmpty ? _typingPlayers.values.last : null;
+  bool get isTyping => _typingPlayers.isNotEmpty;
+  String? get myConfirmedVoteTarget => _myConfirmedVoteTarget;
   List<Map<String, dynamic>> get reactions => _reactions;
   Map<String, dynamic>? get gameResult => _gameResult;
-  
-  bool get isConnected => _socketService.isConnected;
-  String? get socketId => _socketService.socketId;
-  int _latency = 0;
-  int get latency => _latency;
-  Timer? _latencyTimer;
+  List<List<String>> get customWords => List.unmodifiable(_customWords);
+  int get gameStartSeq => _gameStartSeq;
+  int get clockOffsetMs => _clockOffsetMs;
+  int get serverNowMs => DateTime.now().millisecondsSinceEpoch + _clockOffsetMs;
+  bool get sfxMuted => AudioService.instance.isMuted;
+  bool get ttsMuted => TtsService.instance.isMuted;
 
-  GameProvider() {
-    _socketService.initSocket();
-    _initSocketListeners();
-    _loadLocalState();
+  int? get remainingSeconds {
+    final deadline = _room?.phaseDeadline;
+    if (deadline == null || deadline <= 0) return null;
+    final diffMs = deadline - serverNowMs;
+    return (diffMs / 1000).ceil().clamp(0, 9999);
   }
 
-  void _loadLocalState() async {
+  bool get isConnected => _socketService.isConnected;
+  String? get socketId => _socketService.socketId;
+  int get latency => _latency;
+
+  static String _capPlayerName(String raw) {
+    final trimmed = raw.trim();
+    final runes = trimmed.runes.toList();
+    if (runes.length <= 24) return trimmed;
+    return String.fromCharCodes(runes.take(24));
+  }
+
+  GameProvider({SocketService? socketService})
+      : _socketService = socketService ?? SocketService() {
+    _initSocketListeners();
+    _initFuture = _bootstrap();
+  }
+
+  Future<void> _bootstrap() async {
+    await _loadLocalState();
+    if (_disposed) return;
+    _socketService.initSocket(url: _serverUrl);
+  }
+
+  Future<void> _loadLocalState() async {
+    await AudioService.instance.init();
+    await TtsService.instance.loadMutePreference();
+
     final prefs = await SharedPreferences.getInstance();
-    _playerName = prefs.getString('playerName') ?? '';
-    String? lastRoomId = prefs.getString('lastRoomId');
-    
-    if (lastRoomId != null && _playerName.isNotEmpty) {
-      // Attempt rejoin logic if needed, or just let the user click "Rejoin"
+    if (_disposed) return;
+
+    if (!_playerNameOverridden) {
+      _playerName = _capPlayerName(prefs.getString('playerName') ?? '');
+    }
+    _sessionToken ??= prefs.getString('sessionToken');
+
+    final savedAvatarStr = prefs.getString('playerAvatar');
+    if (savedAvatarStr != null && savedAvatarStr.isNotEmpty) {
+      _myAvatar = int.tryParse(savedAvatarStr) ?? savedAvatarStr;
+    }
+
+    if (!_serverUrlOverridden) {
+      final savedServerUrl = prefs.getString('serverUrl');
+      if (savedServerUrl != null && savedServerUrl.trim().isNotEmpty) {
+        _serverUrl = savedServerUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      }
+    }
+
+    if (!_customWordsOverridden) {
+      final savedCustomJson = prefs.getString('customWords');
+      if (savedCustomJson != null && savedCustomJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(savedCustomJson);
+          if (decoded is List) {
+            _customWords = WordPacks.sanitizeCustomWords(decoded);
+          }
+        } catch (_) {}
+      }
+    }
+
+    notifyListeners();
+  }
+
+  Future<void> setPlayerName(String name) async {
+    _playerNameOverridden = true;
+    _playerName = _capPlayerName(name);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('playerName', _playerName);
+    notifyListeners();
+  }
+
+  Future<void> setMyAvatar(dynamic avatar) async {
+    _myAvatar = avatar;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('playerAvatar', avatar.toString());
+    if (_room != null) {
+      _socketService.emit(AppConstants.emitUpdateAvatar, {
+        'roomId': _room!.id,
+        'avatar': avatar,
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> setServerUrl(String url) async {
+    final normalized = url.trim().replaceAll(RegExp(r'/+$'), '');
+    if (normalized.isEmpty) return;
+    _serverUrlOverridden = true;
+    _serverUrl = normalized;
+    _syncedPlayingViaFullSync = false;
+    _room = null;
+    _myRole = null;
+    _myWord = null;
+    _gameResult = null;
+    _eliminatedInfo = null;
+    _clearTransientRoundState();
+    _latency = 0;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('serverUrl', normalized);
+    await _clearSavedSession();
+    _socketService.reconnectTo(normalized);
+    notifyListeners();
+  }
+
+  Future<void> saveCustomWords(List<List<String>> pairs) async {
+    _customWordsOverridden = true;
+    _customWords = WordPacks.sanitizeCustomWords(pairs);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('customWords', jsonEncode(_customWords));
+    notifyListeners();
+  }
+
+  Future<void> toggleSfxMute() async {
+    await AudioService.instance.toggleMute();
+    notifyListeners();
+  }
+
+  Future<void> toggleTtsMute() async {
+    await TtsService.instance.toggleMute();
+    notifyListeners();
+  }
+
+  void setPendingInvite(String? roomId, {String? serverUrl}) {
+    bool changed = false;
+    if (roomId != null && roomId.trim().isNotEmpty) {
+      _pendingInviteRoomId = roomId.trim().toUpperCase();
+      changed = true;
+    }
+    if (serverUrl != null && serverUrl.trim().isNotEmpty) {
+      final normalized = serverUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final uri = Uri.tryParse(normalized);
+      if (uri != null &&
+          (uri.scheme.toLowerCase() == 'http' || uri.scheme.toLowerCase() == 'https') &&
+          uri.host.isNotEmpty &&
+          normalized != _serverUrl) {
+        _pendingInviteServerUrl = normalized;
+        changed = true;
+      }
+    }
+    if (changed) {
       notifyListeners();
     }
   }
 
-  Future<void> setPlayerName(String name) async {
-    _playerName = name;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('playerName', name);
-    notifyListeners();
+  void setPendingInviteRoomId(String? roomId) {
+    setPendingInvite(roomId);
+  }
+
+  String? consumePendingInviteRoomId() {
+    final val = _pendingInviteRoomId;
+    _pendingInviteRoomId = null;
+    return val;
+  }
+
+  Future<void> confirmPendingInviteServer() async {
+    final nextServer = _pendingInviteServerUrl;
+    _pendingInviteServerUrl = null;
+    if (nextServer != null && nextServer.isNotEmpty) {
+      await setServerUrl(nextServer);
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void dismissPendingInviteServer() {
+    if (_pendingInviteServerUrl != null) {
+      _pendingInviteServerUrl = null;
+      notifyListeners();
+    }
+  }
+
+  void clearKicked() {
+    _wasKicked = false;
+  }
+
+  void clearError() {
+    _errorClearTimer?.cancel();
+    _errorClearTimer = null;
+    if (_errorMessage != null) {
+      _errorMessage = null;
+      notifyListeners();
+    }
+  }
+
+  void _updateClockOffset(dynamic serverNowRaw) {
+    if (serverNowRaw is num) {
+      _clockOffsetMs = serverNowRaw.toInt() - DateTime.now().millisecondsSinceEpoch;
+    }
+  }
+
+  void _clearTypingPlayers() {
+    for (final timer in _typingPlayerTimers.values) {
+      timer.cancel();
+    }
+    _typingPlayerTimers.clear();
+    _typingPlayers.clear();
+  }
+
+  void _clearTransientRoundState() {
+    _eliminationAudioTimer?.cancel();
+    _eliminationAudioTimer = null;
+    _clearTypingPlayers();
+    _myConfirmedVoteTarget = null;
+    _glitchGuessPrompt = null;
+  }
+
+  void _applyRoomState(Room nextRoom) {
+    if (nextRoom.status != 'PLAYING') {
+      _syncedPlayingViaFullSync = false;
+    }
+    _room = nextRoom;
+    _isLoading = false;
+    if (nextRoom.status == 'LOBBY') {
+      _myRole = null;
+      _myWord = null;
+      _gameResult = null;
+      _eliminatedInfo = null;
+      _clearTransientRoundState();
+    } else if (nextRoom.status == 'PLAYING') {
+      _gameResult = null;
+    }
+    if (nextRoom.phase != 'GLITCH_GUESS') {
+      _glitchGuessPrompt = null;
+    } else if (nextRoom.glitchGuessState != null) {
+      _glitchGuessPrompt = Map<String, dynamic>.from(nextRoom.glitchGuessState!);
+    }
+    if (nextRoom.phase != 'VOTING') {
+      _myConfirmedVoteTarget = null;
+    } else if (_myConfirmedVoteTarget != null) {
+      final myId = nextRoom.findMe(socketId, _playerName)?.id ?? socketId;
+      if (myId == null || !nextRoom.votes.containsKey(myId)) {
+        _myConfirmedVoteTarget = null;
+      }
+    }
+  }
+
+  void _listen(String event, Function(dynamic) handler) {
+    _boundListeners.add(MapEntry(event, handler));
+    _socketService.on(event, handler);
   }
 
   void _initSocketListeners() {
-    _socketService.on(AppConstants.onRoomUpdate, (data) {
-      if (data != null) {
-        _room = Room.fromJson(data);
-        _isLoading = false;
+    _listen(AppConstants.onRoomUpdate, (data) {
+      if (data is Map) {
+        _applyRoomState(Room.fromJson(Map<String, dynamic>.from(data)));
         notifyListeners();
       }
     });
 
-    // 0. Full Sync (Atomic Update) - The preferred way to sync
-    _socketService.on('full_sync', (data) {
-       if (data != null && data['room'] != null) {
-          _room = Room.fromJson(data['room']);
-          // We could use data['timestamp'] to correct drift if needed
-          _isLoading = false;
-          notifyListeners();
-       }
+    _listen(AppConstants.onFullSync, (data) {
+      if (data is Map && data['room'] is Map) {
+        _updateClockOffset(data['timestamp']);
+        final parsedRoom = Room.fromJson(Map<String, dynamic>.from(data['room'] as Map));
+        _syncedPlayingViaFullSync = parsedRoom.status == 'PLAYING';
+        _applyRoomState(parsedRoom);
+        notifyListeners();
+      }
     });
 
-    // Fix: Listen for descriptions specifically for realtime updates
-    _socketService.on(AppConstants.onUpdateDescriptions, (data) {
+    _listen(AppConstants.onUpdateDescriptions, (data) {
       if (_room != null && data is List) {
-        List<Map<String, dynamic>> descs = data.map((i) => Map<String, dynamic>.from(i)).toList();
+        final descs = data.map((i) => Map<String, dynamic>.from(i as Map)).toList();
         _room = _room!.copyWith(descriptions: descs);
         notifyListeners();
       }
     });
 
-    _socketService.on(AppConstants.onRoomCreated, (data) {
-       if (data['roomId'] != null) {
-         _saveRoomId(data['roomId']);
-       }
-       // Fix: Update room state immediately
-       if (data['room'] != null) {
-         _room = Room.fromJson(data['room']);
-         _isLoading = false;
-         notifyListeners();
-       }
+    _listen(AppConstants.onRoomCreated, (data) {
+      if (data is Map) {
+        _wasKicked = false;
+        if (data['sessionToken'] != null && data['sessionToken'].toString().isNotEmpty) {
+          _sessionToken = data['sessionToken'].toString();
+          _saveSessionToken(_sessionToken!);
+        }
+        if (data['roomId'] != null) {
+          _saveRoomId(data['roomId'].toString());
+        }
+        if (data['room'] is Map) {
+          _applyRoomState(Room.fromJson(Map<String, dynamic>.from(data['room'] as Map)));
+          notifyListeners();
+        }
+      }
     });
 
-    _socketService.on(AppConstants.onYourInfo, (data) {
-      _myRole = data['role'];
-      _myWord = data['word'];
-      // Clear game over state when new game starts
-      _gameResult = null;
-      _eliminatedInfo = null;
-      notifyListeners();
+    _listen(AppConstants.onYourInfo, (data) {
+      if (data is Map) {
+        _myRole = data['role'] as String?;
+        _myWord = data['word'] as String?;
+        _gameResult = null;
+        _eliminatedInfo = null;
+        _glitchGuessPrompt = null;
+        _myConfirmedVoteTarget = null;
+        notifyListeners();
+      }
     });
-    
 
-    
-    // Auto-Rejoin on Connection/Reconnection
-    _socketService.on('connect', (_) {
+    _listen(AppConstants.onConnect, (_) async {
       _errorMessage = null;
       _isLoading = false;
       notifyListeners();
-      _startHeartbeat(); // Start latency check
-      if (_room != null || (_playerName.isNotEmpty == true)) {
-         rejoinGame(); 
+      _startHeartbeat();
+      await _initFuture;
+      if (_disposed) return;
+      if (_room != null || (_playerName.isNotEmpty && (_sessionToken?.isNotEmpty ?? false))) {
+        await rejoinGame();
       }
     });
 
-    _socketService.on('reconnect', (_) {
-       if (_room != null || (_playerName.isNotEmpty == true)) {
-         rejoinGame(); 
-      }
+    _listen(AppConstants.onReconnect, (_) {
+      _startHeartbeat();
+      notifyListeners();
     });
 
-    _socketService.on('connect_error', (data) {
+    _listen(AppConstants.onConnectError, (data) {
       _errorMessage = 'Connection Error: $data';
       _isLoading = false;
       notifyListeners();
     });
 
-    _socketService.on('connect_timeout', (data) {
+    _listen(AppConstants.onConnectTimeout, (data) {
       _errorMessage = 'Connection Timeout';
       _isLoading = false;
       notifyListeners();
     });
 
-    _socketService.on(AppConstants.onError, (data) {
-      _errorMessage = data.toString();
+    _listen(AppConstants.onError, (data) {
+      final msg = data.toString();
+      _setTimedError(msg);
       _isLoading = false;
+      _syncedPlayingViaFullSync = false;
+      if (_room == null) {
+        _clearSavedSession();
+      }
       notifyListeners();
-      // Clear error after 3 seconds
-      Future.delayed(const Duration(seconds: 3), () {
-        _errorMessage = null;
+    });
+
+    _listen(AppConstants.onDisconnect, (_) {
+      _stopHeartbeat();
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onTimerSync, (data) {
+      if (data is Map) {
+        _updateClockOffset(data['serverNow']);
+        if (_room != null) {
+          final deadline = (data['phaseDeadline'] as num?)?.toInt();
+          final duration = (data['timerDuration'] as num?)?.toInt();
+          Map<String, dynamic>? updatedGlitchState = _room!.glitchGuessState;
+          if (data.containsKey('paused') || data.containsKey('graceDeadline')) {
+            final base = Map<String, dynamic>.from(
+              _room!.glitchGuessState ?? _glitchGuessPrompt ?? const {},
+            );
+            if (data.containsKey('paused')) {
+              base['paused'] = data['paused'] == true;
+            }
+            if (data.containsKey('graceDeadline')) {
+              base['graceDeadline'] = (data['graceDeadline'] as num?)?.toInt();
+            }
+            updatedGlitchState = base;
+            _glitchGuessPrompt = Map<String, dynamic>.from(base);
+          }
+          _room = _room!.copyWith(
+            phaseDeadline: deadline,
+            clearPhaseDeadline: deadline == null,
+            timerDuration: duration,
+            clearTimerDuration: duration == null,
+            glitchGuessState: updatedGlitchState,
+          );
+          notifyListeners();
+        }
+      }
+    });
+
+    _listen(AppConstants.onVotingResult, (data) {
+      if (data is Map) {
+        final payload = Map<String, dynamic>.from(data);
+        _eliminatedInfo = payload;
         notifyListeners();
-      });
+        _votingResultTimer?.cancel();
+        _votingResultTimer = Timer(const Duration(seconds: 5), () {
+          if (_eliminatedInfo == payload) {
+            _eliminatedInfo = null;
+            notifyListeners();
+          }
+        });
+        _eliminationAudioTimer?.cancel();
+        final eliminated = payload['eliminated'];
+        if (eliminated is Map) {
+          final role = eliminated['role']?.toString();
+          _eliminationAudioTimer = Timer(const Duration(milliseconds: 80), () {
+            AudioService.instance.playEliminationSound(role);
+          });
+        }
+      }
     });
 
-    _socketService.on('disconnect', (_) {
-       _stopHeartbeat();
-       notifyListeners();
-    });
-
-    // Elimination Popup
-    _socketService.on(AppConstants.onVotingResult, (data) {
-      _eliminatedInfo = data;
-      notifyListeners();
-      // Auto-clear after 4 seconds
-      Future.delayed(const Duration(seconds: 4), () {
-        _eliminatedInfo = null;
+    _listen(AppConstants.onGlitchGuessPrompt, (data) {
+      if (data is Map) {
+        _votingResultTimer?.cancel();
+        _eliminationAudioTimer?.cancel();
+        _eliminatedInfo = null; // Immediately dismiss/supersede voting_result overlay (F5)
+        final prompt = Map<String, dynamic>.from(data);
+        _glitchGuessPrompt = prompt;
+        if (_room != null) {
+          final deadline = (data['phaseDeadline'] as num?)?.toInt();
+          final duration = (data['timerDuration'] as num?)?.toInt();
+          _room = _room!.copyWith(
+            phase: 'GLITCH_GUESS',
+            glitchGuessState: prompt,
+            phaseDeadline: deadline ?? _room!.phaseDeadline,
+            timerDuration: duration ?? _room!.timerDuration,
+          );
+        }
         notifyListeners();
-      });
+      }
     });
 
-    // Typing Indicator
-    _socketService.on(AppConstants.onPlayerTyping, (data) {
-      _typingPlayerId = data['playerId'];
-      _isTyping = data['isTyping'] ?? false;
+    _listen(AppConstants.onGlitchGuessResult, (data) {
+      _glitchGuessPrompt = null;
+      if (data is Map) {
+        final guessedCorrectly = data['correct'] == true;
+        final guess = (data['guess']?.toString() ?? '').trim();
+        final playerName = data['playerName']?.toString() ?? 'The gLiTcH';
+        final timedOut = data['timedOut'] == true;
+        final skipped = data['skipped'] == true;
+        final disconnected = data['disconnected'] == true;
+        final kicked = data['kicked'] == true;
+
+        final String msg;
+        if (guessedCorrectly) {
+          msg = '$playerName guessed "$guess" — CORRECT!';
+        } else if (skipped) {
+          msg = disconnected
+              ? '$playerName disconnected — gLiTcH guess skipped by host.'
+              : '$playerName skipped the Pack word guess.';
+        } else if (timedOut) {
+          msg = disconnected
+              ? '$playerName did not reconnect in time — gLiTcH guess missed.'
+              : '$playerName ran out of time to guess the Pack word.';
+        } else if (kicked) {
+          msg = '$playerName was removed during the gLiTcH guess.';
+        } else if (disconnected) {
+          msg = '$playerName disconnected during the gLiTcH guess.';
+        } else if (guess.isNotEmpty) {
+          msg = '$playerName missed the Pack word ($guess).';
+        } else {
+          msg = '$playerName missed the Pack word.';
+        }
+        _setTimedError(msg);
+      }
       notifyListeners();
-      // Auto-clear after 3 seconds of silence
-      if (_isTyping) {
-        Future.delayed(const Duration(seconds: 3), () {
-          _isTyping = false;
-          _typingPlayerId = null;
+    });
+
+    _listen(AppConstants.onPlayerTyping, (data) {
+      if (data is Map) {
+        final pid = data['playerId']?.toString();
+        final pname = data['playerName']?.toString() ?? 'Someone';
+        final typing = data['isTyping'] == true;
+        if (pid != null && pid.isNotEmpty) {
+          _typingPlayerTimers.remove(pid)?.cancel();
+          if (typing) {
+            _typingPlayers[pid] = pname;
+            _typingPlayerTimers[pid] = Timer(const Duration(seconds: 3), () {
+              _typingPlayerTimers.remove(pid);
+              if (_typingPlayers.remove(pid) != null) {
+                notifyListeners();
+              }
+            });
+          } else {
+            _typingPlayers.remove(pid);
+          }
+          notifyListeners();
+        }
+      }
+    });
+
+    _listen(AppConstants.onReceiveReaction, (data) {
+      if (data is Map) {
+        final reaction = {
+          'id': data['id'],
+          'emoji': data['emoji'],
+          'senderName': data['senderName'],
+          'left': (DateTime.now().millisecondsSinceEpoch % 80) + 10,
+        };
+        _reactions.add(reaction);
+        notifyListeners();
+        late final Timer timer;
+        timer = Timer(const Duration(seconds: 2), () {
+          _reactionTimers.remove(timer);
+          _reactions.removeWhere((r) => r['id'] == reaction['id']);
           notifyListeners();
         });
+        _reactionTimers.add(timer);
       }
     });
 
-    // Floating Reactions
-    _socketService.on(AppConstants.onReceiveReaction, (data) {
-      final reaction = {
-        'id': data['id'], 
-        'emoji': data['emoji'], 
-        'left': (DateTime.now().millisecondsSinceEpoch % 80) + 10
-      };
-      _reactions.add(reaction);
-      notifyListeners();
-      // Auto-remove after 2 seconds
-      Future.delayed(const Duration(seconds: 2), () {
-        _reactions.removeWhere((r) => r['id'] == reaction['id']);
-        notifyListeners();
-      });
-    });
-
-    // Game Over - Show winners and roles
-    _socketService.on(AppConstants.onGameOver, (data) {
-      _gameResult = {
-        'winners': data['winners'],
-        'allRoles': data['allRoles'],
-      };
-      _eliminatedInfo = null; // Clear any elimination popup
-      notifyListeners();
-    });
-
-    // --- ROBUSTNESS & PARITY LISTENERS ---
-
-    // 1. Notification (Server Messages)
-    _socketService.on(AppConstants.onNotification, (data) {
-      // Show as error message temporarily (or use a separate toast channel if UI supported it)
-      // For now, setting _errorMessage triggers the red banner/toast in UI
-      _errorMessage = data['message'];
-      notifyListeners();
-      Future.delayed(const Duration(seconds: 3), () {
-        if (_errorMessage == data['message']) {
-          _errorMessage = null;
-          notifyListeners();
-        }
-      });
-    });
-
-    // 2. Phase Change (Immediate UI Switch)
-    _socketService.on(AppConstants.onPhaseChange, (data) {
-      if (_room != null && data['phase'] != null) {
-        _room = _room!.copyWith(phase: data['phase']);
-        // If we switch phases, usually reactions/typing should clear
-        _isTyping = false;
-        notifyListeners();
-      }
-    });
-
-    // 3. Next Turn (Immediate Active Player Switch)
-    _socketService.on(AppConstants.onNextTurn, (data) {
-      if (_room != null && data['currentTurn'] != null) {
-        // Find index of player with this ID
-        final nextPlayerId = data['currentTurn'];
-        final index = _room!.players.indexWhere((p) => p.id == nextPlayerId);
-        if (index != -1) {
-          _room = _room!.copyWith(currentTurnIndex: index);
-          notifyListeners();
-        }
-      }
-    });
-
-    // 4. New Round (Immediate Round Update)
-    _socketService.on(AppConstants.onNewRound, (data) {
-      if (_room != null) {
-        // data usually has { phase, currentTurn, roundNumber? }
-        // If server strictly sends standard NewRound payload, we assume it triggers robust room_update too.
-        // But we can optimistically update phase.
-        if (data['phase'] != null) {
-          _room = _room!.copyWith(phase: data['phase']);
-        }
-        // Force a robust sync just in case logic is complex
-        requestSync(); 
-        notifyListeners();
-      }
-    });
-    // 5. Update Votes (Realtime Voting Progress)
-    _socketService.on(AppConstants.onUpdateVotes, (data) {
-      if (_room != null && data['votes'] != null) {
-        Map<String, String> newVotes = Map<String, String>.from(data['votes']);
-        _room = _room!.copyWith(votes: newVotes);
-        notifyListeners();
-      }
-    });
-
-    // 6. Game Started (Explicit Start)
-    _socketService.on(AppConstants.onGameStarted, (data) {
-      if (_room != null) {
-        _room = _room!.copyWith(
-          status: 'PLAYING',
-          phase: data['phase'],
-          currentTurnIndex: _room!.players.indexWhere((p) => p.id == data['currentTurn'])
-        );
-        _gameResult = null;
+    _listen(AppConstants.onGameOver, (data) {
+      if (data is Map) {
+        _eliminationAudioTimer?.cancel();
+        AudioService.instance.playWinSound(data['winners']?.toString());
+        _gameResult = {
+          'winners': data['winners'],
+          'allRoles': data['allRoles'],
+          if (data['wordPair'] != null) 'wordPair': data['wordPair'],
+          if (data['scoreboard'] != null) 'scoreboard': data['scoreboard'],
+          if (data['glitchGuess'] != null) 'glitchGuess': data['glitchGuess'],
+        };
         _eliminatedInfo = null;
+        _glitchGuessPrompt = null;
+        _myConfirmedVoteTarget = null;
         notifyListeners();
       }
     });
 
-    // 7. Room Destroyed
-    _socketService.on(AppConstants.onRoomDestroyed, (_) {
-      _errorMessage = 'Room was ended by the host';
-      _room = null;
-      _playerName = ''; // Optional: keep name?
-      _saveRoomId(''); // Clear saved room
-      notifyListeners();
-      Future.delayed(const Duration(seconds: 3), () {
-        _errorMessage = null;
+    _listen(AppConstants.onNotification, (data) {
+      if (data is Map && data['message'] != null) {
+        _setTimedError(data['message'].toString());
         notifyListeners();
-      });
+      }
     });
 
-    // 8. Player Disconnected
-    _socketService.on(AppConstants.onPlayerDisconnected, (data) {
-      // data is the name of string
-      _errorMessage = '$data disconnected';
-      notifyListeners();
-      Future.delayed(const Duration(seconds: 3), () {
-        if (_errorMessage == '$data disconnected') {
-           _errorMessage = null;
-           notifyListeners();
+    _listen(AppConstants.onPhaseChange, (data) {
+      if (_room != null && data is Map && data['phase'] != null) {
+        final nextPhase = data['phase'].toString();
+        _room = _room!.copyWith(phase: nextPhase);
+        _clearTypingPlayers();
+        if (nextPhase != 'VOTING') {
+          _myConfirmedVoteTarget = null;
         }
-      });
-      // We also expect a room_update shortly to remove them or mark them dead
+        if (nextPhase != 'GLITCH_GUESS') {
+          _glitchGuessPrompt = null;
+        }
+        notifyListeners();
+      }
     });
 
-    // 9. Vote Confirmed
-    _socketService.on(AppConstants.onVoteConfirmed, (data) {
-      // Optional: Visual confirmation
-      // _errorMessage = "Vote Submitted"; // Using error message slot for notifications is hacky but works for now
-      // notifyListeners();
+    _listen(AppConstants.onNextTurn, (data) {
+      if (_room != null && data is Map && data['currentTurn'] != null) {
+        final nextPlayerId = data['currentTurn'].toString();
+        final index = _room!.players.indexWhere((p) => p.id == nextPlayerId);
+        final updatedOrder = List<String>.from(_room!.turnOrder);
+        if (updatedOrder.isNotEmpty && updatedOrder.first != nextPlayerId) {
+          updatedOrder.remove(nextPlayerId);
+          updatedOrder.insert(0, nextPlayerId);
+        }
+        final deadline = (data['phaseDeadline'] as num?)?.toInt();
+        final duration = (data['timerDuration'] as num?)?.toInt();
+        _room = _room!.copyWith(
+          currentTurnIndex: index != -1 ? index : _room!.currentTurnIndex,
+          turnOrder: updatedOrder,
+          phaseDeadline: deadline ?? _room!.phaseDeadline,
+          timerDuration: duration ?? _room!.timerDuration,
+        );
+        notifyListeners();
+      }
     });
 
-    // 10. Rejoin Failed
-    _socketService.on(AppConstants.onRejoinFailed, (data) {
+    _listen(AppConstants.onNewRound, (data) {
+      if (_room != null) {
+        _clearTransientRoundState();
+        _eliminatedInfo = null;
+        if (data is Map && data['phase'] != null) {
+          _room = _room!.copyWith(phase: data['phase'].toString());
+        }
+        requestSync();
+        notifyListeners();
+      }
+    });
+
+    _listen(AppConstants.onUpdateVotes, (data) {
+      if (_room != null && data is Map && data['votes'] is Map) {
+        final newVotes = Map<String, String>.from(
+          (data['votes'] as Map).map((k, v) => MapEntry(k.toString(), v.toString())),
+        );
+        _room = _room!.copyWith(votes: newVotes);
+        if (_myConfirmedVoteTarget != null) {
+          final myId = _room!.findMe(socketId, _playerName)?.id ?? socketId;
+          if (myId == null || !newVotes.containsKey(myId)) {
+            _myConfirmedVoteTarget = null;
+          }
+        }
+        notifyListeners();
+      }
+    });
+
+    _listen(AppConstants.onGameStarted, (data) {
+      if (_room != null && data is Map) {
+        final wasSyncedPlaying = _syncedPlayingViaFullSync;
+        _syncedPlayingViaFullSync = false;
+        final currentTurnId = data['currentTurn']?.toString();
+        final idx = currentTurnId != null
+            ? _room!.players.indexWhere((p) => p.id == currentTurnId)
+            : 0;
+        final deadline = (data['phaseDeadline'] as num?)?.toInt();
+        final duration = (data['timerDuration'] as num?)?.toInt();
+        _gameStartSeq++;
+        if (wasSyncedPlaying) {
+          _room = _room!.copyWith(
+            status: (data['status'] ?? 'PLAYING').toString(),
+            phase: data['phase']?.toString() ?? _room!.phase,
+            currentTurnIndex: currentTurnId != null && idx >= 0
+                ? idx
+                : _room!.currentTurnIndex,
+            phaseDeadline: deadline ?? _room!.phaseDeadline,
+            timerDuration: duration ?? _room!.timerDuration,
+          );
+          _gameResult = null;
+          _eliminatedInfo = null;
+        } else {
+          _room = _room!.copyWith(
+            status: (data['status'] ?? 'PLAYING').toString(),
+            phase: data['phase']?.toString() ?? 'DESCRIPTION',
+            currentTurnIndex: idx >= 0 ? idx : 0,
+            turnOrder: currentTurnId != null ? [currentTurnId] : const [],
+            descriptions: const [],
+            previousRounds: const [],
+            votes: const {},
+            readyToVote: const [],
+            round: 1,
+            phaseDeadline: deadline,
+            clearPhaseDeadline: deadline == null,
+            timerDuration: duration,
+            clearTimerDuration: duration == null,
+            clearGlitchGuessState: true,
+            clearGlitchGuess: true,
+          );
+          _gameResult = null;
+          _eliminatedInfo = null;
+          _clearTransientRoundState();
+        }
+        notifyListeners();
+      }
+    });
+
+    _listen(AppConstants.onRoomDestroyed, (_) {
+      _setTimedError('Room was ended by the host');
+      _syncedPlayingViaFullSync = false;
+      _room = null;
+      _myRole = null;
+      _myWord = null;
+      _gameResult = null;
+      _eliminatedInfo = null;
+      _clearTransientRoundState();
+      _clearSavedSession();
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onPlayerDisconnected, (data) {
+      _setTimedError('$data disconnected');
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onKickedFromRoom, (data) {
+      String msg = 'You were removed from this room';
+      if (data is Map) {
+        final raw = data['reason'] ?? data['message'];
+        if (raw != null && raw.toString().trim().isNotEmpty) {
+          msg = raw.toString();
+        }
+      }
+      _wasKicked = true;
+      _syncedPlayingViaFullSync = false;
+      _setTimedError(msg, duration: const Duration(seconds: 4));
+      _room = null;
+      _myRole = null;
+      _myWord = null;
+      _gameResult = null;
+      _eliminatedInfo = null;
+      _clearTransientRoundState();
+      _isLoading = false;
+      _clearSavedSession();
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onPlayerKicked, (data) {
+      String name = 'A player';
+      if (data is Map) {
+        final raw = data['playerName'] ?? data['name'];
+        if (raw != null && raw.toString().trim().isNotEmpty) {
+          name = raw.toString();
+        }
+      }
+      _setTimedError('$name was removed from the room');
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onVoteConfirmed, (data) {
+      if (data is Map && data['targetId'] != null) {
+        _myConfirmedVoteTarget = data['targetId'].toString();
+        notifyListeners();
+      }
+    });
+
+    _listen(AppConstants.onRejoinFailed, (data) {
       _errorMessage = 'Rejoin failed: $data';
+      _syncedPlayingViaFullSync = false;
       _room = null;
-      _isLoading = false; // Stop spinner
-      _saveRoomId(''); // Clear invalid room
-      notifyListeners();
-    });
-    
-    // 11. Left Room Success
-    _socketService.on(AppConstants.onLeftRoomSuccess, (_) {
-      _room = null;
+      _myRole = null;
+      _myWord = null;
+      _gameResult = null;
+      _eliminatedInfo = null;
+      _clearTransientRoundState();
+      _isLoading = false;
+      _clearSavedSession();
       notifyListeners();
     });
 
-    // 12. Player Joined (Instant Update)
-    _socketService.on(AppConstants.onPlayerJoined, (data) {
-      if (_room != null && data['player'] != null) {
-        final newPlayer = Player.fromJson(data['player']);
-        // Check if already exists to avoid dupes
+    _listen(AppConstants.onLeftRoomSuccess, (_) {
+      _syncedPlayingViaFullSync = false;
+      _room = null;
+      _myRole = null;
+      _myWord = null;
+      _gameResult = null;
+      _eliminatedInfo = null;
+      _clearTransientRoundState();
+      _clearSavedSession();
+      notifyListeners();
+    });
+
+    _listen(AppConstants.onPlayerJoined, (data) {
+      if (_room != null && data is Map && data['player'] is Map) {
+        final newPlayer = Player.fromJson(Map<String, dynamic>.from(data['player'] as Map));
         if (!_room!.players.any((p) => p.id == newPlayer.id)) {
-           List<Player> updatedPlayers = List.from(_room!.players)..add(newPlayer);
-           _room = _room!.copyWith(players: updatedPlayers);
-           notifyListeners();
+          final updatedPlayers = List<Player>.from(_room!.players)..add(newPlayer);
+          _room = _room!.copyWith(players: updatedPlayers);
+          notifyListeners();
         }
       }
     });
@@ -358,79 +826,229 @@ class GameProvider extends ChangeNotifier {
 
   Future<void> _saveRoomId(String roomId) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('lastRoomId', roomId);
+    if (roomId.isEmpty) {
+      await prefs.remove('lastRoomId');
+    } else {
+      await prefs.setString('lastRoomId', roomId);
+    }
+  }
+
+  Future<void> _saveSessionToken(String token) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (token.isEmpty) {
+      await prefs.remove('sessionToken');
+    } else {
+      await prefs.setString('sessionToken', token);
+    }
+  }
+
+  Future<void> _clearSavedSession() async {
+    _sessionToken = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('lastRoomId');
+    await prefs.remove('sessionToken');
   }
 
   // --- ACTIONS ---
 
   void createRoom() {
-    if (_playerName.isEmpty) return;
+    final cleanName = _capPlayerName(_playerName);
+    if (cleanName.isEmpty) return;
+    _playerName = cleanName;
+    _wasKicked = false;
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
-    _socketService.emit(AppConstants.emitCreateRoom, {'playerName': _playerName});
+    _socketService.emit(AppConstants.emitCreateRoom, {
+      'playerName': cleanName,
+      'avatar': _myAvatar,
+    });
   }
 
   void joinRoom(String roomId) {
-    if (_playerName.isEmpty || roomId.isEmpty) return;
+    final cleanName = _capPlayerName(_playerName);
+    final cleanRoomId = roomId.trim().toUpperCase();
+    if (cleanName.isEmpty || cleanRoomId.isEmpty) return;
+    _playerName = cleanName;
+    _wasKicked = false;
     _isLoading = true;
     _errorMessage = null;
     notifyListeners();
-    _saveRoomId(roomId); // Optimistic save
-    _socketService.emit(AppConstants.emitJoinRoom, {'roomId': roomId, 'playerName': _playerName});
+    _socketService.emit(AppConstants.emitJoinRoom, {
+      'roomId': cleanRoomId,
+      'playerName': cleanName,
+      'avatar': _myAvatar,
+    });
   }
 
-  void rejoinGame() async {
+  Future<void> rejoinGame() async {
+    await _initFuture;
+    if (_disposed) return;
     final prefs = await SharedPreferences.getInstance();
-    String? lastRoomId = prefs.getString('lastRoomId');
-    if (lastRoomId != null && _playerName.isNotEmpty) {
+    final lastRoomId = prefs.getString('lastRoomId');
+    final token = _sessionToken ?? prefs.getString('sessionToken');
+    if (lastRoomId != null &&
+        lastRoomId.isNotEmpty &&
+        _playerName.isNotEmpty &&
+        token != null &&
+        token.isNotEmpty) {
       _isLoading = true;
       notifyListeners();
-      _socketService.emit(AppConstants.emitRejoinGame, {'roomId': lastRoomId, 'playerName': _playerName});
+      _socketService.emit(AppConstants.emitRejoinGame, {
+        'roomId': lastRoomId,
+        'playerName': _playerName,
+        'sessionToken': token,
+      });
     }
+  }
+
+  void updateConfig(RoomConfig config) {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitUpdateConfig, {
+      'roomId': _room!.id,
+      'config': config.toJson(),
+    });
+  }
+
+  void updateAvatar(dynamic avatar) {
+    setMyAvatar(avatar);
   }
 
   void startGame(int ucCount, int mrWhiteCount, bool showRole) {
     if (_room == null) return;
+    final config = _room!.config.copyWith(
+      ucCount: ucCount,
+      mrWhiteCount: mrWhiteCount,
+      showRole: showRole,
+    );
+    startGameWithConfig(config);
+  }
+
+  void startGameWithConfig(RoomConfig config) {
+    if (_room == null) return;
     _socketService.emit(AppConstants.emitStartGame, {
       'roomId': _room!.id,
-      'config': {
-        'ucCount': ucCount,
-        'mrWhiteCount': mrWhiteCount,
-        'showRole': showRole
-      }
+      'config': config.toJson(),
     });
   }
 
   void submitDescription(String description) {
     if (_room == null) return;
+    stopTyping();
     _socketService.emit(AppConstants.emitSubmitDescription, {
       'roomId': _room!.id,
-      'description': description
+      'description': description,
+    });
+  }
+
+  void advanceVerbalTurn() {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitAdvanceVerbalTurn, {
+      'roomId': _room!.id,
+    });
+  }
+
+  void toggleReadyVote() {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitToggleReadyVote, {
+      'roomId': _room!.id,
+    });
+  }
+
+  void forceStartVote() {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitForceStartVote, {
+      'roomId': _room!.id,
     });
   }
 
   void submitVote(String targetId) {
     if (_room == null) return;
+    _myConfirmedVoteTarget = targetId;
     _socketService.emit(AppConstants.emitSubmitVote, {
       'roomId': _room!.id,
-      'targetId': targetId
+      'targetId': targetId,
+    });
+    notifyListeners();
+  }
+
+  void submitGlitchGuess(String guess) {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitSubmitGlitchGuess, {
+      'roomId': _room!.id,
+      'guess': guess,
     });
   }
 
+  void skipGlitchGuess() {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitSkipGlitchGuess, {
+      'roomId': _room!.id,
+    });
+  }
+
+  void kickPlayer(String targetId) {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitKickPlayer, {
+      'roomId': _room!.id,
+      'targetId': targetId,
+    });
+  }
+
+  void transferHost(String targetId) {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitTransferHost, {
+      'roomId': _room!.id,
+      'targetId': targetId,
+    });
+  }
+
+  void rematch() {
+    if (_room == null) return;
+    _socketService.emit(AppConstants.emitRematch, {'roomId': _room!.id});
+  }
+
+  void onClueInputChanged(String text) {
+    if (_room == null) return;
+    if (text.trim().isEmpty) {
+      stopTyping();
+      return;
+    }
+    if (!_isLocallyTyping) {
+      _isLocallyTyping = true;
+      _socketService.emit(AppConstants.emitTypingStart, {'roomId': _room!.id});
+    }
+    _typingDebounceTimer?.cancel();
+    _typingDebounceTimer = Timer(const Duration(seconds: 2), stopTyping);
+  }
+
+  void stopTyping() {
+    _typingDebounceTimer?.cancel();
+    _typingDebounceTimer = null;
+    if (_isLocallyTyping && _room != null) {
+      _isLocallyTyping = false;
+      _socketService.emit(AppConstants.emitTypingStop, {'roomId': _room!.id});
+    } else {
+      _isLocallyTyping = false;
+    }
+  }
+
   void returnToLobby(String roomId) {
-    _gameResult = null; // Clear game over state
     _socketService.emit(AppConstants.emitReturnToLobby, {'roomId': roomId});
   }
-  
-  void leaveRoom() async {
+
+  Future<void> leaveRoom() async {
     if (_room == null) return;
+    stopTyping();
     _socketService.emit(AppConstants.emitLeaveRoom, {'roomId': _room!.id});
+    _syncedPlayingViaFullSync = false;
     _room = null;
     _myRole = null;
     _myWord = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('lastRoomId');
+    _gameResult = null;
+    _eliminatedInfo = null;
+    _clearTransientRoundState();
+    await _clearSavedSession();
     notifyListeners();
   }
 
@@ -446,7 +1064,10 @@ class GameProvider extends ChangeNotifier {
 
   void sendReaction(String emoji) {
     if (_room == null) return;
-    _socketService.emit(AppConstants.emitSendReaction, {'roomId': _room!.id, 'emoji': emoji});
+    _socketService.emit(AppConstants.emitSendReaction, {
+      'roomId': _room!.id,
+      'emoji': emoji,
+    });
   }
 
   void requestSync() {
@@ -454,23 +1075,31 @@ class GameProvider extends ChangeNotifier {
     _socketService.emit(AppConstants.emitRequestSync, {'roomId': _room!.id});
   }
 
-
   Future<String> checkServerHealth() async {
+    final client = io.HttpClient();
     try {
-      final client = io.HttpClient();
       client.connectionTimeout = const Duration(seconds: 5);
-      // Allow self-signed certs for dev/debug if needed, though we use https prod
-      client.badCertificateCallback = (cert, host, port) => true; 
-      
-      final request = await client.getUrl(Uri.parse(AppConstants.baseUrl));
+      final healthUri = Uri.parse('$_serverUrl/health');
+      final request = await client.getUrl(healthUri);
       final response = await request.close();
-      
+      await response.drain<void>();
+
       if (response.statusCode == 200) {
         return 'Server Reachable (200 OK)';
       }
-      return 'Server Status: ${response.statusCode}';
+
+      // Fallback to root path for legacy server instances
+      final rootRequest = await client.getUrl(Uri.parse(_serverUrl));
+      final rootResponse = await rootRequest.close();
+      await rootResponse.drain<void>();
+      if (rootResponse.statusCode == 200) {
+        return 'Server Reachable (200 OK)';
+      }
+      return 'Server Status: ${rootResponse.statusCode}';
     } catch (e) {
       return 'Network Error: $e';
+    } finally {
+      client.close();
     }
   }
 
@@ -479,10 +1108,10 @@ class GameProvider extends ChangeNotifier {
     _latencyTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
       if (!_socketService.isConnected) return;
       final start = DateTime.now().millisecondsSinceEpoch;
-      _socketService.emitWithAck('ping', null, (_) {
+      _socketService.emitWithAck(AppConstants.emitPing, null, (_) {
         final end = DateTime.now().millisecondsSinceEpoch;
         _latency = end - start;
-        notifyListeners(); // Update UI with ping
+        notifyListeners();
       });
     });
   }
@@ -490,5 +1119,36 @@ class GameProvider extends ChangeNotifier {
   void _stopHeartbeat() {
     _latencyTimer?.cancel();
     _latencyTimer = null;
+  }
+
+  void _setTimedError(String msg, {Duration duration = const Duration(seconds: 3)}) {
+    _errorClearTimer?.cancel();
+    _errorMessage = msg;
+    _errorClearTimer = Timer(duration, () {
+      if (_errorMessage == msg) {
+        _errorMessage = null;
+        notifyListeners();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    for (final entry in _boundListeners) {
+      _socketService.off(entry.key, entry.value);
+    }
+    _boundListeners.clear();
+    _stopHeartbeat();
+    _typingDebounceTimer?.cancel();
+    _errorClearTimer?.cancel();
+    _votingResultTimer?.cancel();
+    _eliminationAudioTimer?.cancel();
+    _clearTypingPlayers();
+    for (final t in _reactionTimers) {
+      t.cancel();
+    }
+    _reactionTimers.clear();
+    super.dispose();
   }
 }

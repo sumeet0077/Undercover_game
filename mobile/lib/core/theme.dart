@@ -30,6 +30,19 @@ class AppTheme {
         bodyMedium: const TextStyle(color: textMain),
         titleLarge: const TextStyle(color: textMain, fontWeight: FontWeight.bold),
       ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: surface,
+        titleTextStyle: const TextStyle(
+          color: textMain,
+          fontSize: 20,
+          fontWeight: FontWeight.bold,
+        ),
+        contentTextStyle: const TextStyle(
+          color: textMain,
+          fontSize: 15,
+        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
           backgroundColor: primary,

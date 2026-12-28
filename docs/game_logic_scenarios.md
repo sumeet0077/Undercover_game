@@ -1,99 +1,112 @@
 # Game Logic & Win Scenarios
 
-This document explains the exact logic rules used by the `GameManager` to determine when the game ends and who wins. It specifically covers how **The Sigma** (Undercover) and **The Glitch** (Mr. White) interact.
-
-## 🧠 Core Rule: The "Bad" Team
-In the code, **The Sigma** and **The Glitch** are effectively on the same team for the purpose of *ending* the game. They share the goal of eliminating the Civilians (The Pack).
-
-- **Team Good (The Pack)** = `CIVILIAN`
-- **Team Bad (The Imposters)** = `UNDERCOVER` + `MR_WHITE`
-
-## 🏆 Win Conditions
-
-The game checks for a winner after every elimination.
-
-### 1. The Pack Wins (Civilians)
-**Condition**: All Imposters are eliminated.
-- `Alive Bad Team == 0`
-
-### 2. The Imposters Win (Sigmas / Glitch)
-**Condition**: The Imposters outnumber or stalemate the Civilians.
-- Rule A: `Alive Bad Team > Alive Good Team` (Overwhelming force)
-- Rule B: `Alive Bad Team == Alive Good Team` AND `Alive Good Team == 1` (1v1 Stalemate Breaker)
-    - *Note: In a 1v1, the Imposter wins immediately because the Civilian cannot vote them out alone.*
-
-### 3. Game Continues
-**Condition**: Any other ratio (e.g., 2 Good vs 2 Bad).
-- *Reason*: If it is 2 vs 2, the Good team still has a voting chance if they coordinate perfectly (or if confusion happens). The game lets them play.
+This document explains the exact rules used by `GameManager` (`server/gameManager.js`) and the local Pass-and-Play engines (`client/src/utils/passAndPlayEngine.js`, `mobile/lib/providers/pass_and_play_provider.dart`) to assign roles, resolve votes, handle **The gLiTcH** last-guess mechanic, and determine match winners.
 
 ---
 
-## 🧪 Scenarios & Combinations
+## 🧠 Core Teams & Stylized Branding
+* **Team Good (`'PACK'` — The Pack):** Knows `packWord`.
+* **Team Bad (Imposters):**
+  * `'SIGMA'` (**The Sigma**): Knows `sigmaWord`.
+  * `'GLITCH'` (**The gLiTcH**): Receives `"You are The gLiTcH"` (no secret word).
+* **Winner Strings:** `'PACK'`, `'SIGMA'`, `'GLITCH'` (displayed on game-over banners as **THE PACK WINS!**, **THE SIGMA WINS!**, and **"THE gLiTcH WINS!"**).
 
-Here is how specific setups play out based on these rules.
+For standard elimination win math, **The Sigma** and **The gLiTcH** count together as the Imposter force.
 
-### Scenario A: Standard (1 Sigma)
-**Setup**: 3 Players (1 Sigma, 2 Civilians)
-1.  **Start**: 1 Bad vs 2 Good. Game ON.
-2.  **Vote**: Civilians eliminate Sigma.
-    - Result: 0 Bad vs 2 Good. **PACK WINS**.
-3.  **Vote**: They eliminate a Civilian instead.
-    - Result: 1 Bad vs 1 Good. **SIGMA WINS** (1v1 Rule).
+---
 
-### Scenario B: The Glitch Solo
-**Setup**: 3 Players (1 Glitch, 2 Civilians)
-- Logic is identical to Scenario A. The Glitch is counted exactly like a Sigma for win/loss math.
-- **Difference**: The Glitch has no word, so they are harder to detect (or easier if they guess wrong).
+## 🏆 Win Conditions (`checkWinCondition(room)`)
 
-### Scenario C: Sigma + Glitch (The Duo)
-**Setup**: 5 Players (1 Sigma, 1 Glitch, 3 Civilians)
-- Team Bad: 2
-- Team Good: 3
+Evaluated after elimination (or after a Glitch last-guess miss/timeout/skip, or mid-game disconnect/leave/kick):
 
-**Path 1: Bad Guys Dominate**
-1.  Vote 1: A Civilian is eliminated.
-    - Count: 2 Bad vs 2 Good.
-    - Result: **Game Continues**.
-2.  Vote 2: Another Civilian is eliminated.
-    - Count: 2 Bad vs 1 Good.
-    - Result: **IMPOSTERS WIN** (Bad > Good).
+1. **The Pack Wins (`'PACK'`):**
+   * `aliveImposters === 0` (all `SIGMA` and `GLITCH` players are eliminated).
+2. **The Imposters Win (`'SIGMA'` or `'GLITCH'`):**
+   * **Majority:** `aliveImposters > alivePack`
+   * **1v1 Stalemate Breaker:** `aliveImposters === alivePack && alivePack === 1` *(in a 1v1, The Pack cannot outvote the Imposter)*.
+   * `checkWinCondition(room)` returns `'SIGMA'` if `aliveSigmas > 0`, otherwise `'GLITCH'` (when only Glitch imposters remain and reach majority or 1v1 parity).
+3. **The gLiTcH Solo / Survival Victory (`'GLITCH'`):**
+   * Triggered immediately when an eliminated `GLITCH` enters `GLITCH_GUESS` and submits a case-insensitive trimmed exact match for `room.packWord`, **or** via `checkWinCondition(room)` when only `GLITCH` imposters remain (`aliveSigmas === 0`) and reach majority or 1v1 parity.
+4. **Game Continues (`null`):**
+   * Any other alive ratio — including **2v2** (`2 Pack vs 2 Imposters`), where The Pack can still win if they coordinate votes or imposters split.
 
-**Path 2: The Pack Strikes Back**
-1.  Vote 1: The Glitch is eliminated.
-    - Count: 1 Bad (Sigma) vs 3 Good.
-    - Result: **Game Continues**.
-2.  Vote 2: The Sigma is eliminated.
-    - Count: 0 Bad vs 3 Good.
-    - Result: **PACK WINS**.
+---
 
-### Scenario D: The "Chaos" Draw (2v2)
-**Setup**: 4 Remaining (1 Sigma, 1 Glitch, 2 Civilians)
-- Logic checks: `2 Bad vs 2 Good`.
-- Is Bad > Good? No.
-- Is 1v1? No.
-- **Result**: Game Continues.
-- *Why?* Theoretically, the 2 Civilians *could* figure it out and vote together. If the Bad guys split their votes or vote for each other by mistake, the Civilians can still win.
+## 🧪 Scenarios & Edge Cases
 
-## 📝 Functional Logic (Code Reference)
+### Scenario A: Standard 3-Player Setup (1 Sigma, 2 Pack)
+1. Start: `1 Bad vs 2 Good`.
+2. Vote eliminates `SIGMA` -> `0 Bad vs 2 Good` -> **`PACK` wins**.
+3. Vote eliminates `PACK` -> `1 Bad vs 1 Good` -> **`SIGMA` wins** (`1v1` rule).
+
+### Scenario B: The gLiTcH Last-Guess Mechanic (`glitchLastGuess: true`)
+**Setup:** 4 Players (`1 GLITCH`, `3 PACK`), `packWord = "Coffee"`.
+1. Vote eliminates `GLITCH`.
+2. Instead of immediately ending the match, `room.phase` transitions to `'GLITCH_GUESS'` (`glitchGuessState = { playerId, playerName }`) and `glitch_guess_prompt` is emitted.
+3. **Path 1 (Exact Match):** Glitch submits `"  coffee "` -> matches `packWord` -> immediate **`'GLITCH'` victory** (`GAMEOVER`, `+3` scoreboard pts for Glitch, `+1` for any Sigma teammates).
+4. **Path 2 (Miss / Timeout / Host `skip_glitch_guess` / Glitch Disconnect):** Treated as a failed guess; `checkWinCondition(room)` runs -> `0 Bad vs 3 Good` -> **`'PACK'` wins**.
+5. **If `glitchLastGuess: false`:** Skipping `GLITCH_GUESS` checks `checkWinCondition` right after voting.
+
+### Scenario C: The "Chaos" 2v2 Continuation
+**Setup:** 4 Remaining (`1 SIGMA`, `1 GLITCH`, `2 PACK`).
+* `aliveImposters = 2`, `alivePack = 2`.
+* `2 > 2` is false; `alivePack === 1` is false -> **Game Continues**.
+
+### Scenario D: First Speaker Never gLiTcH (`firstSpeakerNeverGlitch: true`)
+* In Round 1 of `startGame`, the starting speaker (`roundStartPlayerId` / `turnOrder[0]`) is chosen uniformly from alive non-spectator players whose `role !== 'GLITCH'` (falling back to any alive player only if every player were Glitch).
+* On subsequent rounds (`resolveVoting`), `turnOrder` rotates cleanly starting from the next alive player after `room.roundStartPlayerId`.
+
+### Scenario E: Spectator / Late-Joiner Queue
+* A player joining while `room.status === 'PLAYING'` enters with `isSpectator: true, isAlive: false`.
+* Spectators are excluded from `turnOrder`, `votes`, `your_info`, and `checkWinCondition` counts.
+* On Host `rematch` (or full `return_to_lobby` reset), connected spectators are promoted to active players (`isSpectator = false, isAlive = true, isEliminated = false`).
+
+### Scenario F: Mid-Game Disconnect, Leave, or Host Kick
+* `room.turnOrder` stores ordered **`player.id`** strings (not stale numeric array indices).
+* On active-game removal (`disconnect`, `leave_room`, or `kick_player`):
+  * If `player.isSpectator`, remove cleanly without affecting `turnOrder` or win checks.
+  * Otherwise mark `isAlive = false` (and `isEliminated = true` on leave/kick; `isKicked = true` on kick), transfer host if needed, and remove `player.id` from `turnOrder` / `readyToVote`.
+  * If `phase === 'VOTING'`, delete `room.votes[player.id]` **and** clear any existing votes targeting `player.id` (notifying affected voters so they can re-vote before `resolveVoting` runs).
+  * If `phase === 'GLITCH_GUESS'` and the removed player was the guessing Glitch, resolve as a miss.
+  * Re-evaluate `checkWinCondition(room)`; if a win threshold is met, cancel any pending 5s post-vote timer and transition directly to `GAMEOVER`.
+
+---
+
+## 📝 Canonical Functional Logic (`server/gameManager.js`)
 
 ```javascript
-// server/gameManager.js
 checkWinCondition(room) {
-    const aliveCivilians = room.players.filter(p => p.isAlive && p.role === 'CIVILIAN').length;
-    
-    // Glitch and Sigma count as ONE force
-    const aliveUndercovers = room.players.filter(p => p.isAlive && (p.role === 'UNDERCOVER' || p.role === 'MR_WHITE')).length;
+  const alivePack = room.players.filter(
+    p => p.isAlive && !p.isSpectator && p.role === 'PACK'
+  ).length;
 
-    // 1. Pack Victory
-    if (aliveUndercovers === 0) return 'CIVILIANS';
+  const aliveSigmas = room.players.filter(
+    p => p.isAlive && !p.isSpectator && p.role === 'SIGMA'
+  ).length;
 
-    // 2. Imposter Victory (Majority)
-    if (aliveUndercovers > aliveCivilians) return 'UNDERCOVERS';
-    
-    // 3. Imposter Victory (1v1)
-    if (aliveUndercovers === aliveCivilians && aliveCivilians === 1) return 'UNDERCOVERS';
+  const aliveGlitches = room.players.filter(
+    p => p.isAlive && !p.isSpectator && p.role === 'GLITCH'
+  ).length;
 
-    // 4. Continue
-    return null;
+  // Sigma and gLiTcH count as ONE imposter force
+  const aliveImposters = aliveSigmas + aliveGlitches;
+
+  // 1. Pack Victory
+  if (aliveImposters === 0) return 'PACK';
+
+  // 2. Imposter Victory (Majority or 1v1 Stalemate Breaker)
+  if (aliveImposters > alivePack || (aliveImposters === alivePack && alivePack === 1)) {
+    if (aliveSigmas > 0) return 'SIGMA';
+    return 'GLITCH';
+  }
+
+  // 3. Continue (including 2v2)
+  return null;
 }
 ```
+
+### Canonical Scoreboard Point Formula
+At `GAMEOVER`, every active non-spectator player increments `gamesPlayed += 1`:
+* **`'PACK'` win:** Each `PACK` player gets `+2` (if `isAlive`) or `+1` (if eliminated), and `wins += 1`.
+* **`'SIGMA'` win:** Each `SIGMA` and `GLITCH` player gets `+2` (if `isAlive`) or `+1` (if eliminated), and `wins += 1`.
+* **`'GLITCH'` win:** The winning `GLITCH` gets `+3` and `wins += 1`; any `SIGMA` teammates receive `+1`.

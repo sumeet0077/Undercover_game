@@ -1,11 +1,105 @@
-export const playWinSound = (winner) => {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext) return;
+const SFX_MUTED_KEY = 'uc_sfxMuted';
+const TTS_MUTED_KEY = 'uc_ttsMuted';
 
-    const ctx = new AudioContext();
+export const getSfxMuted = () => {
+    try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem(SFX_MUTED_KEY) === 'true';
+    } catch {
+        return false;
+    }
+};
+
+export const setSfxMuted = (muted) => {
+    const next = Boolean(muted);
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(SFX_MUTED_KEY, String(next));
+        }
+    } catch {
+        // Ignore storage errors
+    }
+    return next;
+};
+
+export const getTtsMuted = () => {
+    try {
+        return typeof localStorage !== 'undefined' && localStorage.getItem(TTS_MUTED_KEY) === 'true';
+    } catch {
+        return false;
+    }
+};
+
+export const setTtsMuted = (muted) => {
+    const next = Boolean(muted);
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(TTS_MUTED_KEY, String(next));
+        }
+    } catch {
+        // Ignore storage errors
+    }
+    return next;
+};
+
+export const speakText = (text, options = {}) => {
+    const muted = options?.muted ?? getTtsMuted();
+    if (muted) return;
+    if (typeof window === 'undefined' || !window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
+        return;
+    }
+    const synth = window.speechSynthesis;
+    synth.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    const voices = typeof synth.getVoices === 'function' ? synth.getVoices() : [];
+    const femaleVoice = voices.find(
+        (v) => v.name.includes('Female') || v.name.includes('Samantha') || v.name.includes('Google US English')
+    );
+    if (femaleVoice) utterance.voice = femaleVoice;
+    utterance.rate = options.rate ?? 0.9;
+    synth.speak(utterance);
+};
+
+let sharedAudioCtx = null;
+let sharedAudioCtxCtor = null;
+let pendingDingTimer = null;
+
+function getSharedAudioContext() {
+    if (typeof window === 'undefined') return { ctx: null, AudioCtx: null };
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return { ctx: null, AudioCtx: null };
+
+    if (!sharedAudioCtx || sharedAudioCtxCtor !== AudioCtx || sharedAudioCtx.state === 'closed') {
+        sharedAudioCtx = new AudioCtx();
+        sharedAudioCtxCtor = AudioCtx;
+    }
+
+    if (sharedAudioCtx.state === 'suspended' && typeof sharedAudioCtx.resume === 'function') {
+        try {
+            const res = sharedAudioCtx.resume();
+            if (res && typeof res.catch === 'function') res.catch(() => {});
+        } catch {
+            // Ignore resume errors
+        }
+    }
+
+    return { ctx: sharedAudioCtx, AudioCtx };
+}
+
+export const playWinSound = (winner, options = {}) => {
+    const muted = options?.muted ?? getSfxMuted();
+    if (muted) return;
+
+    const { ctx, AudioCtx } = getSharedAudioContext();
+    if (!ctx || !AudioCtx) return;
+
+    if (pendingDingTimer) {
+        clearTimeout(pendingDingTimer);
+        pendingDingTimer = null;
+    }
+
     const now = ctx.currentTime;
 
-    if (winner === 'CIVILIANS') {
+    if (winner === 'PACK') {
         // Happy C Major Arpeggio (C4, E4, G4, C5)
         [261.63, 329.63, 392.00, 523.25].forEach((freq, i) => {
             const osc = ctx.createOscillator();
@@ -26,7 +120,12 @@ export const playWinSound = (winner) => {
         });
 
         // Add a little "ding" at the end
-        setTimeout(() => {
+        pendingDingTimer = setTimeout(() => {
+            pendingDingTimer = null;
+            if (options?.muted ?? getSfxMuted()) return;
+            if (typeof window === 'undefined') return;
+            const currentAudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (currentAudioCtx !== AudioCtx || sharedAudioCtx !== ctx || ctx.state === 'closed') return;
             const osc = ctx.createOscillator();
             const gain = ctx.createGain();
             osc.type = 'sine';
@@ -40,7 +139,7 @@ export const playWinSound = (winner) => {
         }, 400);
 
     } else {
-        // UNDERCOVERS / MR WHITE: Dark, suspenseful chord
+        // SIGMA / GLITCH: Dark, suspenseful chord
         // Dissonant Cluster (C#3, G3, C4)
         [138.59, 196.00, 261.63].forEach((freq) => {
             const osc = ctx.createOscillator();
@@ -77,10 +176,10 @@ export const playWinSound = (winner) => {
     }
 };
 
-export const playRoleSound = (role) => {
+export const playRoleSound = (role, options = {}) => {
     // Reuse win sounds but INVERTED for elimination:
-    // Civilian died = BAD = Play Danger Sound (Undercovers theme)
-    // Imposter died = GOOD = Play Happy Sound (Civilians theme)
-    const soundTheme = role === 'CIVILIAN' ? 'UNDERCOVERS' : 'CIVILIANS';
-    playWinSound(soundTheme);
+    // Pack member died = BAD = Play Danger Sound (Sigma theme)
+    // Imposter died = GOOD = Play Happy Sound (Pack theme)
+    const soundTheme = role === 'PACK' ? 'SIGMA' : 'PACK';
+    playWinSound(soundTheme, options);
 };

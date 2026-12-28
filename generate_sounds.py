@@ -5,7 +5,7 @@ import struct
 import os
 
 SAMPLE_RATE = 44100
-OUTPUT_DIR = "/Users/sumeetdas/Desktop/Antigravity Workspaces/Undercover_game/undercover-game/mobile/assets/sounds"
+OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mobile", "assets", "sounds")
 
 def save_wav(filename, data, sample_rate):
     # Ensure data is 16-bit PCM
@@ -67,7 +67,7 @@ def apply_exponential_decay(wave_data, decay_factor=5):
     return wave_data * decay
 
 def generate_civilian_win():
-    print("Generating Civilian Win Sound...")
+    print("Generating Sigma Bluff — Pack Win / Imposter Eliminated Sound (civilian_win.wav)...")
     # C Major Arpeggio (C4, E4, G4, C5)
     freqs = [261.63, 329.63, 392.00, 523.25]
     duration_per_note = 0.6
@@ -133,7 +133,7 @@ def generate_civilian_win():
 
 
 def generate_undercover_win():
-    print("Generating Undercover Win Sound...")
+    print("Generating Sigma Bluff — Imposter Win / Pack Eliminated Sound (undercover_win.wav)...")
     # Dissonant Cluster
     freqs = [138.59, 196.00, 261.63]
     duration = 3.0
@@ -197,7 +197,8 @@ def generate_undercover_win():
 if __name__ == "__main__":
     if not os.path.exists(OUTPUT_DIR):
         os.makedirs(OUTPUT_DIR)
-        
+
+    print(f"Writing Sigma Bluff audio assets to: {OUTPUT_DIR}")
     generate_civilian_win()
     generate_undercover_win()
-    print("Done.")
+    print("Sigma Bluff audio generation complete.")
