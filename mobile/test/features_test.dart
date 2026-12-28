@@ -120,7 +120,8 @@ void main() {
       expect(parsed.verbalMode, isTrue);
 
       final bounded = parsed.bounded(4);
-      expect(bounded.ucCount + bounded.mrWhiteCount, 1);
+      expect(bounded.ucCount, 1);
+      expect(bounded.mrWhiteCount, 0);
       expect(parsed.bounded(5).ucCount + parsed.bounded(5).mrWhiteCount, 2);
       expect(parsed.bounded(7).ucCount + parsed.bounded(7).mrWhiteCount, 3);
     });
@@ -142,6 +143,10 @@ void main() {
       final classic7 = base.applyPreset('CLASSIC', 7);
       expect(classic7.ucCount, 2);
       expect(classic7.mrWhiteCount, 1);
+
+      final chaos4 = base.applyPreset('CHAOS', 4);
+      expect(chaos4.ucCount, 1);
+      expect(chaos4.mrWhiteCount, 0);
 
       final chaos7 = base.applyPreset('CHAOS', 7);
       expect(chaos7.ucCount, 2);

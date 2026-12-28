@@ -124,8 +124,8 @@ class RoomConfig {
       mw = 0;
     }
     if (uc + mw > maxImposters) {
-      mw = math.min(mw, maxImposters);
-      uc = math.min(uc, maxImposters - mw);
+      uc = math.min(uc, maxImposters);
+      mw = math.min(mw, maxImposters - uc);
       if (uc + mw < 1) {
         uc = 1;
         mw = 0;
